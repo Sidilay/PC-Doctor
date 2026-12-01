@@ -9,6 +9,7 @@
 
 import threading
 import tkinter as tk
+import webbrowser
 import customtkinter as ctk
 
 from cpu_test import CpuTester
@@ -16,6 +17,8 @@ from gpu_test import GpuTester
 from hardware_info import HardwareMonitor, get_system_specs
 from network_test import POPULAR_DNS, NetworkTester, is_valid_host
 from ram_test import RamTester
+
+GITHUB_URL = "https://github.com/Sidilay/PC-Doctor"
 
 
 def _load_color(percent):
@@ -137,12 +140,25 @@ class PCDoctorApp(ctk.CTk):
             btn.pack(fill="x", padx=12, pady=4)
             self.nav_buttons[key] = btn
 
+        ctk.CTkButton(
+            self.sidebar,
+            text="GitHub: Sidilay/PC-Doctor",
+            height=24,
+            anchor="w",
+            corner_radius=6,
+            fg_color="transparent",
+            hover_color="#1E293B",
+            text_color="#38BDF8",
+            font=ctk.CTkFont(size=11, underline=True),
+            command=lambda: webbrowser.open(GITHUB_URL),
+        ).pack(side="bottom", fill="x", padx=12, pady=(0, 12))
+
         ctk.CTkLabel(
             self.sidebar,
             text="by sidilay",
             font=ctk.CTkFont(size=12, weight="bold"),
             text_color="#64748B",
-        ).pack(side="bottom", anchor="w", padx=18, pady=14)
+        ).pack(side="bottom", anchor="w", padx=18, pady=(6, 0))
 
         self.content = ctk.CTkFrame(self, fg_color="transparent")
         self.content.pack(side="right", fill="both", expand=True, padx=16, pady=14)
