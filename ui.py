@@ -2,23 +2,41 @@
 Главный модуль графического интерфейса (GUI) для проекта «PC Doctor».
 
 Интерфейс разделён на две части:
-- Слева расположено боковое меню с переключением разделов.
+- Слева расположено боковое меню с переключением разделов и сохранением отчёта.
 - Справа отображается выбранный инструмент (Мониторинг, О системе,
-  Тест CPU, Тест RAM, Тест GPU, Тест Сети).
+  Тест CPU, Тест RAM, Тест GPU, Диски, Тест Сети).
 """
 
+import os
+import sys
 import threading
 import tkinter as tk
+from tkinter import filedialog, messagebox
 import webbrowser
 import customtkinter as ctk
 
 from cpu_test import CpuTester
+from disk_test import DiskTester, get_disks_info
 from gpu_test import GpuTester
-from hardware_info import HardwareMonitor, get_system_specs
+from hardware_info import HardwareMonitor, build_diagnostic_report, get_system_specs
 from network_test import POPULAR_DNS, NetworkTester, is_valid_host
 from ram_test import RamTester
 
 GITHUB_URL = "https://github.com/Sidilay/PC-Doctor"
+
+
+def _resource_path(filename):
+    """Возвращает путь к файлу ресурсов при обычном запуске и внутри .exe (PyInstaller)."""
+    base_dir = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base_dir, filename)
+
+
+def _fmt_rate(bytes_per_sec):
+    """Форматирует скорость сети в КБ/с или МБ/с."""
+    kb_s = bytes_per_sec / 1024.0
+    if kb_s >= 1024.0:
+        return f"{kb_s / 1024.0:.1f} МБ/с"
+    return f"{kb_s:.0f} КБ/с"
 
 
 def _load_color(percent):
@@ -61,8 +79,15 @@ class PCDoctorApp(ctk.CTk):
         super().__init__()
 
         self.title("PC Doctor — Диагностика и тестирование ПК")
-        self.geometry("900x630")
-        self.minsize(820, 560)
+        self.geometry("920x660")
+        self.minsize(840, 590)
+
+        icon_file = _resource_path("pc_doctor.ico")
+        if os.path.exists(icon_file):
+            try:
+                self.iconbitmap(icon_file)
+            except Exception:
+                pass
 
         self._is_closing = False
         self._after_id = None
@@ -72,9 +97,11 @@ class PCDoctorApp(ctk.CTk):
         self.cpu_tester = CpuTester()
         self.ram_tester = RamTester()
         self.gpu_tester = GpuTester()
+        self.disk_tester = DiskTester()
         self.network_tester = NetworkTester()
 
         self._dns_map = dict(POPULAR_DNS)
+        self._disks_info = get_disks_info()
         self._specs_data = None
         self._specs_applied = False
         self._last_net_count = -1
@@ -87,6 +114,7 @@ class PCDoctorApp(ctk.CTk):
         self._build_cpu_page()
         self._build_ram_page()
         self._build_gpu_page()
+        self._build_disk_page()
         self._build_network_page()
 
         self._show_page("monitor")
@@ -123,13 +151,14 @@ class PCDoctorApp(ctk.CTk):
             ("cpu", "Тест CPU"),
             ("ram", "Тест RAM"),
             ("gpu", "Тест GPU"),
+            ("disk", "Диски"),
             ("network", "Тест Сети"),
         ]
         for key, title in menu_items:
             btn = ctk.CTkButton(
                 self.sidebar,
                 text=title,
-                height=38,
+                height=36,
                 anchor="w",
                 corner_radius=8,
                 fg_color="transparent",
@@ -137,7 +166,7 @@ class PCDoctorApp(ctk.CTk):
                 font=ctk.CTkFont(size=14, weight="bold"),
                 command=lambda k=key: self._show_page(k),
             )
-            btn.pack(fill="x", padx=12, pady=4)
+            btn.pack(fill="x", padx=12, pady=3)
             self.nav_buttons[key] = btn
 
         ctk.CTkButton(
@@ -151,7 +180,7 @@ class PCDoctorApp(ctk.CTk):
             text_color="#38BDF8",
             font=ctk.CTkFont(size=11, underline=True),
             command=lambda: webbrowser.open(GITHUB_URL),
-        ).pack(side="bottom", fill="x", padx=12, pady=(0, 12))
+        ).pack(side="bottom", fill="x", padx=12, pady=(0, 10))
 
         ctk.CTkLabel(
             self.sidebar,
@@ -159,6 +188,17 @@ class PCDoctorApp(ctk.CTk):
             font=ctk.CTkFont(size=12, weight="bold"),
             text_color="#64748B",
         ).pack(side="bottom", anchor="w", padx=18, pady=(6, 0))
+
+        ctk.CTkButton(
+            self.sidebar,
+            text="Сохранить отчёт (.txt)",
+            height=34,
+            corner_radius=8,
+            fg_color="#1E293B",
+            hover_color="#334155",
+            font=ctk.CTkFont(size=13, weight="bold"),
+            command=self._save_report,
+        ).pack(side="bottom", fill="x", padx=12, pady=(0, 6))
 
         self.content = ctk.CTkFrame(self, fg_color="transparent")
         self.content.pack(side="right", fill="both", expand=True, padx=16, pady=14)
@@ -244,7 +284,13 @@ class PCDoctorApp(ctk.CTk):
         self.mon_gpu_sub = ctk.CTkLabel(
             gpu_card, text="Датчики температуры и загрузки (NVIDIA)", font=ctk.CTkFont(size=12), text_color="#94A3B8"
         )
-        self.mon_gpu_sub.pack(anchor="w", padx=16, pady=(0, 12))
+        self.mon_gpu_sub.pack(anchor="w", padx=16, pady=(0, 10))
+
+        # Скорость сети и активность диска
+        io_row = ctk.CTkFrame(page, fg_color="transparent")
+        io_row.pack(fill="x", pady=(0, 6))
+        self.mon_net_tile = self._make_stat_tile(io_row, "Сеть (приём / отдача)")
+        self.mon_disk_tile = self._make_stat_tile(io_row, "Диск (чтение / запись)")
 
     # ------------------------------------------------------------------
     # Страница 2: О системе (характеристики железа)
@@ -430,7 +476,125 @@ class PCDoctorApp(ctk.CTk):
         self.gpu_tester.start(duration=duration)
 
     # ------------------------------------------------------------------
-    # Страница 6: Тест Сети (простой столбиковый график пинга)
+    # Страница 6: Диски (разделы и тест скорости)
+    # ------------------------------------------------------------------
+
+    def _build_disk_page(self):
+        page = self.pages["disk"]
+        top = ctk.CTkFrame(page, fg_color="transparent")
+        top.pack(fill="x", pady=(0, 8))
+        ctk.CTkLabel(top, text="Накопители (SSD / HDD)", font=ctk.CTkFont(size=20, weight="bold")).pack(side="left")
+        ctk.CTkButton(top, text="Обновить", width=110, height=32, command=self._refresh_disks_list).pack(side="right")
+
+        list_card = ctk.CTkFrame(page, corner_radius=10)
+        list_card.pack(fill="x", pady=(0, 10))
+        ctk.CTkLabel(
+            list_card, text="Установленные разделы дисков", font=ctk.CTkFont(size=15, weight="bold")
+        ).pack(anchor="w", padx=16, pady=(10, 4))
+        self.disk_list_box = ctk.CTkScrollableFrame(list_card, height=130, fg_color="transparent")
+        self.disk_list_box.pack(fill="x", padx=10, pady=(0, 10))
+
+        ctrl = self._make_card(page, "Тест скорости чтения и записи")
+        row = ctk.CTkFrame(ctrl, fg_color="transparent")
+        row.pack(fill="x", padx=16, pady=(2, 12))
+
+        mounts = [d["mount"] for d in self._disks_info] or ["C:\\"]
+        ctk.CTkLabel(row, text="Диск:", font=ctk.CTkFont(size=13)).pack(side="left", padx=(0, 6))
+        self.disk_mount_var = ctk.StringVar(value=mounts[0])
+        self.disk_mount_menu = ctk.CTkOptionMenu(row, values=mounts, variable=self.disk_mount_var, width=90)
+        self.disk_mount_menu.pack(side="left", padx=(0, 12))
+
+        ctk.CTkLabel(row, text="Файл:", font=ctk.CTkFont(size=13)).pack(side="left", padx=(0, 6))
+        self.disk_size_var = ctk.StringVar(value="128 МБ")
+        ctk.CTkOptionMenu(row, values=["64 МБ", "128 МБ", "256 МБ"], variable=self.disk_size_var, width=100).pack(
+            side="left", padx=(0, 12)
+        )
+
+        self.disk_start_btn = ctk.CTkButton(row, text="Старт", width=110, command=self._start_disk_test)
+        self.disk_start_btn.pack(side="left", padx=(0, 8))
+        self.disk_stop_btn = ctk.CTkButton(
+            row, text="Стоп", width=100, fg_color="#DC2626", hover_color="#B91C1C", state="disabled", command=self.disk_tester.stop
+        )
+        self.disk_stop_btn.pack(side="left")
+
+        self.disk_status_lbl = ctk.CTkLabel(ctrl, text="Статус: готов к проверке", font=ctk.CTkFont(size=14, weight="bold"))
+        self.disk_status_lbl.pack(anchor="w", padx=16, pady=(0, 6))
+        self.disk_bar = ctk.CTkProgressBar(ctrl, height=14)
+        self.disk_bar.pack(fill="x", padx=16, pady=(0, 14))
+        self.disk_bar.set(0.0)
+
+        tiles = ctk.CTkFrame(page, fg_color="transparent")
+        tiles.pack(fill="x", pady=(0, 8))
+        self.disk_write_tile = self._make_stat_tile(tiles, "Скорость записи")
+        self.disk_read_tile = self._make_stat_tile(tiles, "Скорость чтения")
+
+        self._render_disks_list()
+
+    def _refresh_disks_list(self):
+        self._disks_info = get_disks_info()
+        mounts = [d["mount"] for d in self._disks_info] or ["C:\\"]
+        self.disk_mount_menu.configure(values=mounts)
+        if self.disk_mount_var.get() not in mounts:
+            self.disk_mount_var.set(mounts[0])
+        self._render_disks_list()
+
+    def _render_disks_list(self):
+        for child in self.disk_list_box.winfo_children():
+            child.destroy()
+
+        if not self._disks_info:
+            ctk.CTkLabel(self.disk_list_box, text="Доступные разделы не найдены.", text_color="#94A3B8").pack(anchor="w", padx=8)
+            return
+
+        for d in self._disks_info:
+            item = ctk.CTkFrame(self.disk_list_box, fg_color="#0F172A", corner_radius=8)
+            item.pack(fill="x", padx=4, pady=3)
+            info_line = (
+                f"{d['mount']} ({d['fstype']}) — свободно {d['free_gb']:.1f} ГБ "
+                f"из {d['total_gb']:.1f} ГБ ({d['percent']:.0f}%)"
+            )
+            ctk.CTkLabel(item, text=info_line, font=ctk.CTkFont(size=12, weight="bold")).pack(
+                anchor="w", padx=12, pady=(6, 3)
+            )
+            bar = ctk.CTkProgressBar(item, height=8, progress_color=_load_color(d["percent"]))
+            bar.pack(fill="x", padx=12, pady=(0, 8))
+            bar.set(min(1.0, d["percent"] / 100.0))
+
+    def _start_disk_test(self):
+        mount = self.disk_mount_var.get()
+        size_mb = int(self.disk_size_var.get().split()[0])
+        self.disk_tester.start(mount, size_mb=size_mb)
+
+    def _save_report(self):
+        """Формирует текстовый отчёт диагностики и сохраняет его в выбранный .txt файл."""
+        save_path = filedialog.asksaveasfilename(
+            title="Сохранить отчёт диагностики",
+            defaultextension=".txt",
+            initialfile="PC_Doctor_Отчёт.txt",
+            filetypes=[("Текстовый файл", "*.txt"), ("Все файлы", "*.*")],
+        )
+        if not save_path:
+            return
+
+        report_text = build_diagnostic_report(
+            self._specs_data,
+            self.hw_monitor,
+            get_disks_info(),
+            self.cpu_tester,
+            self.ram_tester,
+            self.gpu_tester,
+            self.disk_tester,
+            self.network_tester,
+        )
+        try:
+            with open(save_path, "w", encoding="utf-8") as f:
+                f.write(report_text)
+            messagebox.showinfo("PC Doctor", f"Отчёт успешно сохранён:\n{save_path}")
+        except OSError as exc:
+            messagebox.showerror("PC Doctor", f"Не удалось сохранить файл:\n{exc}")
+
+    # ------------------------------------------------------------------
+    # Страница 7: Тест Сети (простой столбиковый график пинга)
     # ------------------------------------------------------------------
 
     def _build_network_page(self):
@@ -628,6 +792,13 @@ class PCDoctorApp(ctk.CTk):
             self.mon_gpu_lbl.configure(text="Датчики GPU недоступны", text_color="#94A3B8")
             self.mon_gpu_bar.set(0.0)
 
+        self.mon_net_tile.configure(
+            text=f"↓ {_fmt_rate(self.hw_monitor.net_down_bps)}  •  ↑ {_fmt_rate(self.hw_monitor.net_up_bps)}"
+        )
+        self.mon_disk_tile.configure(
+            text=f"Чт: {self.hw_monitor.disk_read_mb_s:.1f}  •  Зп: {self.hw_monitor.disk_write_mb_s:.1f} МБ/с"
+        )
+
         # 2. Заполняем вкладку «О системе», как только данные готовы
         if self._specs_data is not None and not self._specs_applied:
             for key, lbl in self.specs_labels.items():
@@ -670,7 +841,16 @@ class PCDoctorApp(ctk.CTk):
         else:
             self.gpu_temp_tile.configure(text=gt.mode_name)
 
-        # 6. Обновляем страницу Тест Сети
+        # 6. Обновляем страницу Диски
+        dt = self.disk_tester
+        self.disk_start_btn.configure(state="disabled" if dt.is_running else "normal")
+        self.disk_stop_btn.configure(state="normal" if dt.is_running else "disabled")
+        self.disk_status_lbl.configure(text=f"{dt.status_text}  ({dt.stage})")
+        self.disk_bar.set(dt.progress)
+        self.disk_write_tile.configure(text=f"{dt.write_speed:.0f} МБ/с" if dt.write_speed > 0 else "—")
+        self.disk_read_tile.configure(text=f"{dt.read_speed:.0f} МБ/с" if dt.read_speed > 0 else "—")
+
+        # 7. Обновляем страницу Тест Сети
         nt = self.network_tester
         if nt.is_running and nt.mode == "monitor":
             self.net_combo.configure(state="disabled")
@@ -732,6 +912,7 @@ class PCDoctorApp(ctk.CTk):
         self.cpu_tester.stop()
         self.ram_tester.stop()
         self.gpu_tester.stop()
+        self.disk_tester.stop()
         self.network_tester.stop()
 
     def on_closing(self):

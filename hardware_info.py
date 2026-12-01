@@ -5,10 +5,12 @@
 BIOS, планки памяти, видеокарта) и обновляет текущие датчики нагрузки в фоне.
 """
 
+from datetime import datetime
 import json
 import platform
 import subprocess
 import threading
+import time
 import winreg
 import psutil
 
@@ -163,7 +165,7 @@ def get_system_specs():
 
 
 class HardwareMonitor:
-    """Фоновый монитор: каждую секунду обновляет загрузку CPU, RAM и GPU."""
+    """Фоновый монитор: каждую секунду обновляет загрузку CPU, RAM, GPU, диска и сети."""
 
     def __init__(self):
         psutil.cpu_percent(interval=None)
@@ -174,9 +176,32 @@ class HardwareMonitor:
         self.ram_percent = 0.0
         self.gpu_stats = None
 
+        self.net_down_bps = 0.0
+        self.net_up_bps = 0.0
+        self.disk_read_mb_s = 0.0
+        self.disk_write_mb_s = 0.0
+
+        self._prev_net = self._safe_net_io()
+        self._prev_disk = self._safe_disk_io()
+        self._prev_time = time.monotonic()
+
         self._stop_event = threading.Event()
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
+
+    @staticmethod
+    def _safe_net_io():
+        try:
+            return psutil.net_io_counters()
+        except OSError:
+            return None
+
+    @staticmethod
+    def _safe_disk_io():
+        try:
+            return psutil.disk_io_counters()
+        except OSError:
+            return None
 
     def _loop(self):
         """Цикл сбора датчиков раз в 1 секунду в отдельном потоке."""
@@ -194,9 +219,86 @@ class HardwareMonitor:
             self.ram_total_gb = mem.total / BYTES_IN_GB
             self.ram_percent = mem.percent
 
+            now = time.monotonic()
+            dt = max(0.1, now - self._prev_time)
+            self._prev_time = now
+
+            net_now = self._safe_net_io()
+            if net_now is not None and self._prev_net is not None:
+                self.net_down_bps = max(0.0, (net_now.bytes_recv - self._prev_net.bytes_recv) / dt)
+                self.net_up_bps = max(0.0, (net_now.bytes_sent - self._prev_net.bytes_sent) / dt)
+            self._prev_net = net_now
+
+            disk_now = self._safe_disk_io()
+            if disk_now is not None and self._prev_disk is not None:
+                self.disk_read_mb_s = max(0.0, (disk_now.read_bytes - self._prev_disk.read_bytes) / dt / (1024 * 1024))
+                self.disk_write_mb_s = max(0.0, (disk_now.write_bytes - self._prev_disk.write_bytes) / dt / (1024 * 1024))
+            self._prev_disk = disk_now
+
             self.gpu_stats = get_nvidia_gpu_stats()
             self._stop_event.wait(1.0)
 
     def stop(self):
         """Останавливает фоновый опрос датчиков при закрытии программы."""
         self._stop_event.set()
+
+
+def build_diagnostic_report(specs, hw, disks, cpu_tester, ram_tester, gpu_tester, disk_tester, net_tester):
+    """Формирует понятный текстовый отчёт диагностики ПК для сохранения в .txt."""
+    lines = [
+        "========================================================",
+        "         ОТЧЁТ ДИАГНОСТИКИ ПК — PC Doctor (by sidilay)  ",
+        "========================================================",
+        f"Дата и время: {datetime.now().strftime('%d.%m.%Y %H:%M:%S')}",
+        "",
+        "--- СВЕДЕНИЯ О СИСТЕМЕ ---",
+    ]
+    if specs:
+        lines.extend([
+            f"Система:           {specs.get('os', '—')}",
+            f"Процессор:         {specs.get('cpu_name', '—')} ({specs.get('cpu_cores', '—')})",
+            f"Материнская плата: {specs.get('board', '—')}",
+            f"BIOS:              {specs.get('bios', '—')}",
+            f"Память (RAM):      {specs.get('ram_sticks', '—')}",
+            f"Видеокарта:        {specs.get('gpu_name', '—')} ({specs.get('gpu_vram', '—')})",
+        ])
+    else:
+        lines.append("Сведения ещё загружаются.")
+
+    lines.extend([
+        "",
+        "--- ТЕКУЩИЙ МОНИТОРИНГ ---",
+        f"Загрузка CPU: {hw.cpu_percent:.1f}% (частота: {hw.cpu_freq_mhz:.0f} МГц)",
+        f"Загрузка RAM: {hw.ram_used_gb:.1f} / {hw.ram_total_gb:.1f} ГБ ({hw.ram_percent:.1f}%)",
+    ])
+    if hw.gpu_stats:
+        g = hw.gpu_stats
+        lines.append(f"Видеокарта:   {g['load_percent']:.0f}%, температура {g['temp_c']:.0f} °C")
+
+    lines.append("")
+    lines.append("--- ДИСКИ ---")
+    for d in disks:
+        lines.append(
+            f"{d['mount']} ({d['fstype']}) — свободно {d['free_gb']:.1f} ГБ из {d['total_gb']:.1f} ГБ (занято {d['percent']:.0f}%)"
+        )
+
+    lines.extend([
+        "",
+        "--- РЕЗУЛЬТАТЫ ТЕСТОВ ---",
+        f"Тест CPU:  {cpu_tester.status_text} | Баллы: {cpu_tester.score} | Ошибок: {cpu_tester.errors}",
+        f"Тест RAM:  {ram_tester.status_text} | Скорость: {ram_tester.speed_mb_s:.0f} МБ/с | Ошибок: {ram_tester.errors}",
+        f"Тест GPU:  {gpu_tester.status_text} | Средний FPS: {gpu_tester.avg_fps:.1f}",
+        f"Тест Диск: {disk_tester.status_text}",
+    ])
+
+    net_stats = net_tester.get_stats()
+    if net_stats and net_stats["avg"] is not None:
+        lines.append(
+            f"Тест Сети: {net_tester.last_host or '—'} | Средний пинг: {net_stats['avg']:.1f} мс | Потери: {net_stats['loss_pct']}%"
+        )
+    else:
+        lines.append(f"Тест Сети: {net_tester.status_text}")
+
+    lines.append("")
+    lines.append("Репозиторий проекта: https://github.com/Sidilay/PC-Doctor")
+    return "\n".join(lines)
